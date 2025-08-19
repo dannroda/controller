@@ -1,5 +1,36 @@
 use async_trait::async_trait;
 use auto_impl::auto_impl;
+
+// Custom logging macros with "[Account]" prefix using println
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        println!("[Account] DEBUG: {}", format_args!($($arg)*))
+    };
+}
+
+macro_rules! error {
+    ($($arg:tt)*) => {
+        println!("[Account] ERROR: {}", format_args!($($arg)*))
+    };
+}
+
+macro_rules! info {
+    ($($arg:tt)*) => {
+        println!("[Account] INFO: {}", format_args!($($arg)*))
+    };
+}
+
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        println!("[Account] TRACE: {}", format_args!($($arg)*))
+    };
+}
+
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        println!("[Account] WARN: {}", format_args!($($arg)*))
+    };
+}
 use starknet::core::types::{
     BlockHashAndNumber, BlockId, BroadcastedDeclareTransaction,
     BroadcastedDeployAccountTransaction, BroadcastedInvokeTransaction, BroadcastedTransaction,
@@ -54,6 +85,10 @@ impl Clone for CartridgeJsonRpcProvider {
 
 impl CartridgeJsonRpcProvider {
     pub fn new(rpc_url: Url) -> Self {
+        debug!(
+            "Creating new CartridgeJsonRpcProvider with URL: {}",
+            rpc_url
+        );
         Self {
             inner: JsonRpcClient::new(HttpTransport::new(rpc_url.clone())),
             rpc_url,
@@ -71,6 +106,16 @@ impl CartridgeProvider for CartridgeJsonRpcProvider {
         signature: Vec<Felt>,
         fee_source: Option<FeeSource>,
     ) -> Result<ExecuteFromOutsideResponse, ExecuteFromOutsideError> {
+        debug!(
+            "Adding execute outside transaction for address: {}",
+            address
+        );
+        trace!("Outside execution details: {:?}", outside_execution);
+        trace!("Signature length: {}", signature.len());
+        if let Some(fee_src) = &fee_source {
+            trace!("Fee source: {:?}", fee_src);
+        }
+
         let request = JsonRpcRequest {
             id: 1,
             jsonrpc: "2.0",
@@ -83,23 +128,86 @@ impl CartridgeProvider for CartridgeJsonRpcProvider {
             },
         };
 
+        debug!("Sending RPC request to: {}", self.rpc_url);
+        trace!("Request method: {}", request.method);
+
         let client = Client::new();
-        let response = client
+        let response = match client
             .post(self.rpc_url.as_str())
             .header("Content-Type", "application/json")
             .json(&request)
             .send()
-            .await?;
+            .await
+        {
+            Ok(resp) => {
+                debug!("Received response with status: {}", resp.status());
+                resp
+            }
+            Err(err) => {
+                error!("Failed to send request: {}", err);
+                return Err(err.into());
+            }
+        };
 
-        let json_response: Value = response.json().await?;
+        let json_response: Value = match response.json().await {
+            Ok(json) => {
+                trace!("Received JSON response: {}", json);
+                json
+            }
+            Err(err) => {
+                error!("Failed to parse response as JSON: {}", err);
+                return Err(err.into());
+            }
+        };
+
         let json_rpc_response: JsonRpcResponse<ExecuteFromOutsideResponse> =
-            serde_json::from_value(json_response)?;
+            match serde_json::from_value(json_response) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    error!("Failed to deserialize JSON-RPC response: {}", err);
+                    return Err(err.into());
+                }
+            };
 
         match json_rpc_response {
-            JsonRpcResponse::Success { result, .. } => Ok(result),
-            JsonRpcResponse::Error { error, .. } => Err(error.into()),
+            JsonRpcResponse::Success { result, .. } => {
+                info!(
+                    "Successfully added execute outside transaction with hash: {}",
+                    result.transaction_hash
+                );
+                Ok(result)
+            }
+            JsonRpcResponse::Error { error, .. } => {
+                warn!("RPC error: code={}, message={}", error.code, error.message);
+                Err(error.into())
+            }
         }
     }
+}
+
+// Helper macro to log provider method calls
+macro_rules! log_provider_call {
+    ($method:expr, $($arg:expr),*) => {{
+        let method_name = $method;
+        debug!("Calling provider method: {}", method_name);
+        $(
+            trace!("  Argument: {:?}", $arg);
+        )*
+
+        let result = $method($($arg),*).await;
+
+        match &result {
+            Ok(res) => {
+                debug!("Provider method {} completed successfully", method_name);
+                trace!("  Result: {:?}", res);
+            },
+            Err(err) => {
+                warn!("Provider method {} failed with error: {}", method_name, err);
+            }
+        }
+
+        result
+    }};
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -109,7 +217,21 @@ impl Provider for CartridgeJsonRpcProvider {
         &self,
         transaction_hash: Hash256,
     ) -> Result<Vec<MessageWithStatus>, ProviderError> {
-        self.inner.get_messages_status(transaction_hash).await
+        debug!(
+            "Getting messages status for transaction hash: {:?}",
+            transaction_hash
+        );
+        let result = self.inner.get_messages_status(transaction_hash).await;
+        match &result {
+            Ok(messages) => {
+                debug!("Successfully retrieved {} messages", messages.len());
+                trace!("Messages: {:?}", messages);
+            }
+            Err(err) => {
+                warn!("Failed to get messages status: {}", err);
+            }
+        }
+        result
     }
 
     async fn get_storage_proof<B, H, A, K>(
@@ -288,7 +410,34 @@ impl Provider for CartridgeJsonRpcProvider {
         R: AsRef<FunctionCall> + Send + Sync,
         B: AsRef<BlockId> + Send + Sync,
     {
-        self.inner.call(request, block_id).await
+        let function_call = request.as_ref();
+        debug!(
+            "Calling contract function at address: {}",
+            function_call.contract_address
+        );
+        trace!(
+            "Entry point selector: {:?}",
+            function_call.entry_point_selector
+        );
+        trace!("Function calldata: {:?}", function_call.calldata);
+        trace!("Block ID: {:?}", block_id.as_ref());
+
+        let result = self.inner.call(request, block_id).await;
+
+        match &result {
+            Ok(response) => {
+                debug!(
+                    "Contract call successful, received {} values",
+                    response.len()
+                );
+                trace!("Response values: {:?}", response);
+            }
+            Err(err) => {
+                warn!("Contract call failed: {}", err);
+            }
+        }
+
+        result
     }
 
     async fn estimate_fee<R, S, B>(
@@ -361,7 +510,27 @@ impl Provider for CartridgeJsonRpcProvider {
     where
         I: AsRef<BroadcastedInvokeTransaction> + Send + Sync,
     {
-        self.inner.add_invoke_transaction(invoke_transaction).await
+        let tx = invoke_transaction.as_ref();
+        info!("Adding invoke transaction to the blockchain");
+        debug!("Sender address: {}", tx.sender_address);
+        trace!("Transaction details: {:?}", tx);
+
+        let result = self.inner.add_invoke_transaction(invoke_transaction).await;
+
+        match &result {
+            Ok(tx_result) => {
+                info!(
+                    "Successfully added invoke transaction with hash: {}",
+                    tx_result.transaction_hash
+                );
+                debug!("Transaction details: {:?}", tx_result);
+            }
+            Err(err) => {
+                error!("Failed to add invoke transaction: {}", err);
+            }
+        }
+
+        result
     }
 
     async fn add_declare_transaction<D>(
@@ -371,9 +540,31 @@ impl Provider for CartridgeJsonRpcProvider {
     where
         D: AsRef<BroadcastedDeclareTransaction> + Send + Sync,
     {
-        self.inner
+        let tx = declare_transaction.as_ref();
+        info!("Adding declare transaction to the blockchain");
+        debug!("Sender address: {}", tx.sender_address);
+        trace!("Transaction details: {:?}", tx);
+
+        let result = self
+            .inner
             .add_declare_transaction(declare_transaction)
-            .await
+            .await;
+
+        match &result {
+            Ok(tx_result) => {
+                info!(
+                    "Successfully added declare transaction with hash: {}",
+                    tx_result.transaction_hash
+                );
+                debug!("Class hash: {}", tx_result.class_hash);
+                trace!("Transaction details: {:?}", tx_result);
+            }
+            Err(err) => {
+                error!("Failed to add declare transaction: {}", err);
+            }
+        }
+
+        result
     }
 
     async fn add_deploy_account_transaction<D>(
@@ -383,9 +574,31 @@ impl Provider for CartridgeJsonRpcProvider {
     where
         D: AsRef<BroadcastedDeployAccountTransaction> + Send + Sync,
     {
-        self.inner
+        let tx = deploy_account_transaction.as_ref();
+        info!("Adding deploy account transaction to the blockchain");
+        debug!("Contract address salt: {}", tx.contract_address_salt);
+        trace!("Transaction details: {:?}", tx);
+
+        let result = self
+            .inner
             .add_deploy_account_transaction(deploy_account_transaction)
-            .await
+            .await;
+
+        match &result {
+            Ok(tx_result) => {
+                info!(
+                    "Successfully added deploy account transaction with hash: {}",
+                    tx_result.transaction_hash
+                );
+                debug!("Contract address: {}", tx_result.contract_address);
+                trace!("Transaction details: {:?}", tx_result);
+            }
+            Err(err) => {
+                error!("Failed to add deploy account transaction: {}", err);
+            }
+        }
+
+        result
     }
 
     async fn trace_transaction<H>(
@@ -395,7 +608,24 @@ impl Provider for CartridgeJsonRpcProvider {
     where
         H: AsRef<Felt> + Send + Sync,
     {
-        self.inner.trace_transaction(transaction_hash).await
+        debug!(
+            "Tracing transaction with hash: {:?}",
+            transaction_hash.as_ref()
+        );
+
+        let result = self.inner.trace_transaction(transaction_hash).await;
+
+        match &result {
+            Ok(trace) => {
+                debug!("Successfully retrieved transaction trace");
+                trace!("Trace details: {:?}", trace);
+            }
+            Err(err) => {
+                warn!("Failed to trace transaction: {}", err);
+            }
+        }
+
+        result
     }
 
     async fn simulate_transactions<B, T, S>(
@@ -409,9 +639,36 @@ impl Provider for CartridgeJsonRpcProvider {
         T: AsRef<[BroadcastedTransaction]> + Send + Sync,
         S: AsRef<[SimulationFlag]> + Send + Sync,
     {
-        self.inner
+        let txs = transactions.as_ref();
+        debug!(
+            "Simulating {} transactions at block: {:?}",
+            txs.len(),
+            block_id.as_ref()
+        );
+        trace!("Simulation flags: {:?}", simulation_flags.as_ref());
+        trace!("Transactions: {:?}", txs);
+
+        let result = self
+            .inner
             .simulate_transactions(block_id, transactions, simulation_flags)
-            .await
+            .await;
+
+        match &result {
+            Ok(simulated_txs) => {
+                debug!(
+                    "Successfully simulated {} transactions",
+                    simulated_txs.len()
+                );
+                for (i, tx) in simulated_txs.iter().enumerate() {
+                    trace!("Simulated transaction #{} result: {:?}", i, tx);
+                }
+            }
+            Err(err) => {
+                warn!("Failed to simulate transactions: {}", err);
+            }
+        }
+
+        result
     }
 
     async fn trace_block_transactions<B>(
@@ -431,7 +688,31 @@ impl Provider for CartridgeJsonRpcProvider {
     where
         R: AsRef<[ProviderRequestData]> + Send + Sync,
     {
-        self.inner.batch_requests(requests).await
+        let reqs = requests.as_ref();
+        info!("Sending batch request with {} requests", reqs.len());
+
+        for (i, req) in reqs.iter().enumerate() {
+            debug!("Batch request #{}: {:?}", i, req);
+        }
+
+        let result = self.inner.batch_requests(requests).await;
+
+        match &result {
+            Ok(responses) => {
+                info!(
+                    "Batch request successful, received {} responses",
+                    responses.len()
+                );
+                for (i, resp) in responses.iter().enumerate() {
+                    debug!("Batch response #{}: {:?}", i, resp);
+                }
+            }
+            Err(err) => {
+                error!("Batch request failed: {}", err);
+            }
+        }
+
+        result
     }
 }
 
